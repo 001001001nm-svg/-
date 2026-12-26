@@ -11,6 +11,7 @@ import random
 import sqlite3
 import time
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -430,6 +431,19 @@ async def buttons(call: CallbackQuery, bot: Bot):
     await call.answer(note, show_alert=bool(note))
 
 
+async def health_server():
+    """Нужен для Render Web Service: отвечает на порту PORT."""
+    app = web.Application()
+    app.router.add_get("/", lambda request: ping())
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+
+
+async def ping():
+    return web.Response(text="OK")
+
+
 async def main():
     if not TOKEN:
         raise SystemExit("Задайте переменную окружения BOT_TOKEN")
@@ -437,6 +451,7 @@ async def main():
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
     dp.include_router(router)
+    await health_server()
     await bot.delete_webhook()
     await dp.start_polling(bot)
 
