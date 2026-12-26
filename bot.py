@@ -23,13 +23,24 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "empire.db")
 
 # ---------- БАЛАНС (меняйте под себя) ----------
-MAX_OFFLINE = 12          # часов дохода накапливается максимум
+MAX_OFFLINE = 3           # часов дохода накапливается максимум
 SLAVE_PRICE = 100         # базовая цена раба
-SLAVE_GOLD = 8            # золота в час от одного раба
+SLAVE_GOLD = 1            # золота В МИНУТУ от одного раба
 SLAVE_FOOD = 2            # еды в час на одного раба
 FARM_FOOD = 40            # еды в час за уровень фермы
 ATTACK_COOLDOWN = 600     # секунд между атаками
 SHIELD = 3600             # защита после нападения
+ALLIANCE_PRICE = 1000     # цена создания союза
+ALLIANCE_LIMIT = 20       # максимум участников
+
+QUESTS = {  # код: (название, поле, цель, золото, алмазы)
+    "s5": ("Купить 5 рабов", "slaves", 5, 200, 1),
+    "s20": ("Иметь 20 рабов", "slaves", 20, 800, 3),
+    "a30": ("Нанять 30 воинов", "soldiers", 30, 500, 2),
+    "w1": ("Первая победа", "wins", 1, 300, 2),
+    "w10": ("10 побед", "wins", 10, 2000, 10),
+    "l5": ("Достичь 5 уровня", "level", 5, 1000, 5),
+}
 
 UNITS = {  # код: (название, цена, сила, нужный уровень казармы)
     "soldiers": ("🗡 Воины", 50, 10, 1),
@@ -58,6 +69,12 @@ db.execute("""CREATE TABLE IF NOT EXISTS players(
     wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
     last_tick REAL, last_attack REAL DEFAULT 0, shield REAL DEFAULT 0,
     last_daily REAL DEFAULT 0)""")
+db.execute("""CREATE TABLE IF NOT EXISTS alliances(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, owner INTEGER)""")
+columns = [c["name"] for c in db.execute("PRAGMA table_info(players)")]
+for column, kind in (("alliance", "INTEGER DEFAULT 0"), ("quests", "TEXT DEFAULT ''")):
+    if column not in columns:
+        db.execute(f"ALTER TABLE players ADD COLUMN {column} {kind}")
 db.commit()
 
 
@@ -68,6 +85,7 @@ def save(uid, **fields):
 
 
 def income(p):
+    """Золота в минуту."""
     return p["slaves"] * SLAVE_GOLD * (1 + 0.15 * p["mine"])
 
 
@@ -81,8 +99,8 @@ def get(uid):
     need = p["slaves"] * SLAVE_FOOD * hours
     available = p["food"] + p["farm"] * FARM_FOOD * hours
     fed = min(1, available / need) if need else 1
-    earned = income(p) * hours * (0.5 + 0.5 * fed)  # голодные работают хуже
-    pending = min(p["pending"] + earned, income(p) * MAX_OFFLINE)
+    earned = income(p) * hours * 60 * (0.5 + 0.5 * fed)  # голодные работают хуже
+    pending = min(p["pending"] + earned, income(p) * MAX_OFFLINE * 60)
     save(uid, food=max(0, available - need), pending=pending, last_tick=now)
     return db.execute("SELECT * FROM players WHERE id=?", (uid,)).fetchone()
 
@@ -92,7 +110,24 @@ def power(p):
 
 
 def defense(p):
-    return int(power(p) * (1 + 0.1 * p["wall"])) + 50
+    bonus = 0.1 * p["wall"] + ally_bonus(p)
+    return int(power(p) * (1 + bonus)) + 50
+
+
+def members(aid):
+    return db.execute("SELECT * FROM players WHERE alliance=? ORDER BY level DESC, xp DESC",
+                      (aid,)).fetchall()
+
+
+def ally_bonus(p):
+    """+3% защиты за каждого союзника, максимум 30%."""
+    if not p["alliance"]:
+        return 0
+    return min(0.3, 0.03 * (len(members(p["alliance"])) - 1))
+
+
+def get_alliance(aid):
+    return db.execute("SELECT * FROM alliances WHERE id=?", (aid,)).fetchone()
 
 
 def add_xp(uid, amount):
@@ -128,7 +163,8 @@ MAIN = kb(
     [("⛓ Рабы", "slaves"), ("🏗 Стройка", "build")],
     [("⚔️ Армия", "army"), ("🔥 Война", "war")],
     [("🏪 Рынок", "market"), ("🎁 Бонус дня", "daily")],
-    [("🏆 Панель лидеров", "top:power")],
+    [("🤝 Союзы", "ally"), ("📜 Список империй", "list:0")],
+    [("🎯 Задания", "quests"), ("🏆 Панель лидеров", "top:power")],
 )
 
 
@@ -138,7 +174,7 @@ def profile(p):
         f"Уровень {p['level']} · опыт {p['xp']}/{p['level'] * 100}\n\n"
         f"💰 Золото: {p['gold']}\n💎 Алмазы: {p['gems']}\n🍞 Еда: {int(p['food'])}\n"
         f"⛓ Рабы: {p['slaves']}/{p['house'] * 10}\n"
-        f"📦 Накоплено: {int(p['pending'])} 💰 ({int(income(p))}/час)\n\n"
+        f"📦 Накоплено: {int(p['pending'])} 💰 ({int(income(p))}/мин)\n\n"
         f"⚔️ Атака: {power(p)} · 🛡 Защита: {defense(p)}\n"
         f"Победы: {p['wins']} · Поражения: {p['losses']}"
     )
@@ -147,7 +183,7 @@ def profile(p):
 def slaves_screen(p):
     price = slave_price(p)
     text = (f"⛓ <b>Рабы: {p['slaves']}/{p['house'] * 10}</b>\n"
-            f"Доход: {int(income(p))} 💰/час\n"
+            f"Доход: {int(income(p))} 💰/мин\n"
             f"Едят: {p['slaves'] * SLAVE_FOOD}/час, ферма даёт {p['farm'] * FARM_FOOD}/час\n"
             f"Без еды доход падает вдвое.\n\nЦена раба: от {price} 💰\nУ вас: {p['gold']} 💰")
     return text, kb([("Купить 1", "slave:1"), ("Купить 5", "slave:5")], [BACK])
@@ -196,6 +232,104 @@ def top_screen(uid, mode):
     return text, kb([("⚔️ Сила", "top:power"), ("💰 Золото", "top:gold"), ("⭐ Уровень", "top:level")], [BACK])
 
 
+def list_screen(page):
+    total = db.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+    pages = max(1, (total + 7) // 8)
+    page = max(0, min(page, pages - 1))
+    rows = db.execute("SELECT * FROM players ORDER BY level DESC, xp DESC, id LIMIT 8 OFFSET ?",
+                      (page * 8,)).fetchall()
+    text = f"📜 <b>Все империи: {total}</b> (стр. {page + 1}/{pages})\n\n"
+    for i, r in enumerate(rows, page * 8 + 1):
+        a = get_alliance(r["alliance"])
+        tag = f" · 🤝 {html.escape(a['name'])}" if a else ""
+        text += (f"{i}. <b>{html.escape(r['name'])}</b>\n"
+                 f"    ур. {r['level']} · ⚔️ {power(r)}{tag}\n")
+    nav = []
+    if page > 0:
+        nav.append(("◀️", f"list:{page - 1}"))
+    if page < pages - 1:
+        nav.append(("▶️", f"list:{page + 1}"))
+    return text, kb(*([nav] if nav else []), [BACK])
+
+
+def ally_screen(p):
+    a = get_alliance(p["alliance"])
+    if a:
+        team = members(a["id"])
+        text = (f"🤝 <b>Союз «{html.escape(a['name'])}»</b>\n"
+                f"Участники: {len(team)}/{ALLIANCE_LIMIT}\n"
+                f"Бонус защиты: +{round(ally_bonus(p) * 100)}%\n\n")
+        rows = []
+        for r in team:
+            crown = "👑 " if r["id"] == a["owner"] else ""
+            text += f"{crown}{html.escape(r['name'])} — ур. {r['level']}\n"
+            if p["id"] == a["owner"] and r["id"] != p["id"]:
+                rows.append([(f"❌ Исключить {r['name']}", f"kick:{r['id']}")])
+        return text, kb(*rows, [("🚪 Выйти из союза", "leave")], [BACK])
+    text = (f"🤝 <b>Союзы</b>\nСоюзники не воюют друг с другом и усиливают защиту.\n\n"
+            f"Создать свой: /union Название ({ALLIANCE_PRICE} 💰)\n\nВступить:")
+    rows = db.execute("""SELECT a.id, a.name, COUNT(p.id) AS n FROM alliances a
+                         JOIN players p ON p.alliance=a.id GROUP BY a.id
+                         HAVING n<? ORDER BY n DESC LIMIT 10""", (ALLIANCE_LIMIT,)).fetchall()
+    if not rows:
+        text += "\nпока нет ни одного союза."
+    return text, kb(*[[(f"{r['name']} ({r['n']})", f"join:{r['id']}")] for r in rows], [BACK])
+
+
+def join_alliance(p, aid):
+    if p["alliance"]:
+        return "Вы уже в союзе"
+    if not get_alliance(aid) or len(members(aid)) >= ALLIANCE_LIMIT:
+        return "Союз недоступен"
+    save(p["id"], alliance=aid)
+    return "Вы вступили в союз!"
+
+
+def leave_alliance(p):
+    a = get_alliance(p["alliance"])
+    if not a:
+        return "Вы не в союзе"
+    save(p["id"], alliance=0)
+    team = members(a["id"])
+    if not team:
+        db.execute("DELETE FROM alliances WHERE id=?", (a["id"],))
+    elif a["owner"] == p["id"]:
+        db.execute("UPDATE alliances SET owner=? WHERE id=?", (team[0]["id"], a["id"]))
+    db.commit()
+    return "Вы вышли из союза"
+
+
+def kick(p, target):
+    a = get_alliance(p["alliance"])
+    t = get(target)
+    if not a or a["owner"] != p["id"] or not t or t["alliance"] != a["id"] or target == p["id"]:
+        return "Нельзя исключить"
+    save(target, alliance=0)
+    return "Игрок исключён"
+
+
+def quests_screen(p):
+    text = "🎯 <b>Задания</b>\n\n"
+    rows = []
+    done = p["quests"].split(",")
+    for code, (title, field, goal, gold, gems) in QUESTS.items():
+        if code in done:
+            text += f"✅ {title}\n"
+            continue
+        text += f"▫️ {title}: {min(p[field], goal)}/{goal} (+{gold} 💰, +{gems} 💎)\n"
+        if p[field] >= goal:
+            rows.append([(f"🎁 Забрать: {title}", f"claim:{code}")])
+    return text, kb(*rows, [BACK])
+
+
+def claim(p, code):
+    _, field, goal, gold, gems = QUESTS[code]
+    if code in p["quests"].split(",") or p[field] < goal:
+        return "Награда недоступна"
+    save(p["id"], gold=p["gold"] + gold, gems=p["gems"] + gems, quests=p["quests"] + code + ",")
+    return f"Награда: +{gold} 💰, +{gems} 💎"
+
+
 # ---------- ДЕЙСТВИЯ ----------
 def buy_slaves(p, count):
     if p["slaves"] + count > p["house"] * 10:
@@ -241,11 +375,16 @@ def trade(p, kind):
     return "Сделка совершена"
 
 
+def allies(a, b):
+    return bool(a["alliance"]) and a["alliance"] == b["alliance"]
+
+
 def find_enemy(p):
     now = time.time()
     rows = db.execute("SELECT id FROM players WHERE id!=? AND shield<? AND level BETWEEN ? AND ?",
                       (p["id"], now, p["level"] - 3, p["level"] + 3)).fetchall()
-    return get(random.choice(rows)["id"]) if rows else None
+    enemies = [e for e in (get(r["id"]) for r in rows) if not allies(p, e)]
+    return random.choice(enemies) if enemies else None
 
 
 def fight(a, d):
@@ -315,6 +454,25 @@ async def rename(m: Message, command: CommandObject):
         return await m.answer("Переименование стоит 10 💎")
     save(p["id"], name=name, gems=p["gems"] - 10)
     await m.answer("Название изменено", reply_markup=MAIN)
+
+
+@router.message(Command("union"))
+async def union(m: Message, command: CommandObject):
+    p = get(m.from_user.id)
+    name = clean_name(command.args or "")
+    if not p or len(name) < 3:
+        return await m.answer("Формат: /union Название (сначала /start)")
+    if p["alliance"]:
+        return await m.answer("Вы уже в союзе")
+    if p["gold"] < ALLIANCE_PRICE:
+        return await m.answer(f"Нужно {ALLIANCE_PRICE} 💰")
+    taken = [r["name"].casefold() for r in db.execute("SELECT name FROM alliances")]
+    if name.casefold() in taken:
+        return await m.answer("Такое название уже занято")
+    aid = db.execute("INSERT INTO alliances(name, owner) VALUES(?,?)", (name, p["id"])).lastrowid
+    save(p["id"], alliance=aid, gold=p["gold"] - ALLIANCE_PRICE)
+    text, markup = ally_screen(get(p["id"]))
+    await m.answer(text, reply_markup=markup)
 
 
 @router.message(Command("give"))
@@ -397,6 +555,23 @@ async def buttons(call: CallbackQuery, bot: Bot):
                  food=p["food"] + 100, last_daily=time.time())
             note = f"🎁 +{gold} 💰, +2 💎, +100 🍞"
             await show(call, profile(get(uid)), MAIN)
+    elif action == "list":
+        await show(call, *list_screen(int(args[0])))
+    elif action == "ally":
+        await show(call, *ally_screen(p))
+    elif action in ("join", "leave", "kick"):
+        if action == "join":
+            note = join_alliance(p, int(args[0]))
+        elif action == "leave":
+            note = leave_alliance(p)
+        else:
+            note = kick(p, int(args[0]))
+        await show(call, *ally_screen(get(uid)))
+    elif action == "quests":
+        await show(call, *quests_screen(p))
+    elif action == "claim":
+        note = claim(p, args[0])
+        await show(call, *quests_screen(get(uid)))
     elif action == "top":
         await show(call, *top_screen(uid, args[0]))
     elif action == "war":
@@ -418,6 +593,8 @@ async def buttons(call: CallbackQuery, bot: Bot):
             note = "Армия ещё отдыхает"
         elif not enemy or enemy["id"] == uid or enemy["shield"] > time.time():
             note = "Противник под защитой"
+        elif allies(p, enemy):
+            note = "Это ваш союзник"
         elif power(p) == 0:
             note = "У вас нет армии"
         else:
